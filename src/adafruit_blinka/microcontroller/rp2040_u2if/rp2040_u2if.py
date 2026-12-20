@@ -21,6 +21,19 @@ _HID_RECOVERY = (
     "is negative, unplug the board and plug it back in instead."
 )
 
+# One I2C read reply is 64 bytes: the command ID, the status and up to 62 bytes
+# of data. Each read is its own I2C transaction, so a larger read can't be split
+# into several without changing what some devices return.
+_I2C_READ_MAX = 62
+
+
+def _check_i2c_read_size(size):
+    """Raise ValueError for a read that doesn't fit in one reply."""
+    if size > _I2C_READ_MAX:
+        raise ValueError(
+            f"u2if: I2C reads are limited to {_I2C_READ_MAX} bytes, not {size}"
+        )
+
 
 def _same_serial_number(first, second):
     """Compare USB serial numbers, ignoring case and a leading 0x.
@@ -461,7 +474,7 @@ class RP2040_u2if:
         if self._i2c_index is None:
             raise RuntimeError("I2C bus not initialized.")
 
-        end = end if end else len(buffer)
+        end = end if end is not None else len(buffer)
 
         write_cmd = self.I2C0_WRITE if self._i2c_index == 0 else self.I2C1_WRITE
         stop_flag = 0x01 if stop else 0x00
@@ -481,15 +494,15 @@ class RP2040_u2if:
 
     def _i2c_read(self, address, buffer, start=0, end=None):
         """Read data from an address and into the buffer"""
-        # TODO: support chunkified reads
         if self._i2c_index is None:
             raise RuntimeError("I2C bus not initialized.")
 
-        end = end if end else len(buffer)
+        end = end if end is not None else len(buffer)
 
         read_cmd = self.I2C0_READ if self._i2c_index == 0 else self.I2C1_READ
         stop_flag = 0x01  # always stop
         read_size = end - start
+        _check_i2c_read_size(read_size)
 
         resp = self._hid_xfer(bytes([read_cmd, address, stop_flag, read_size]), True)
         if resp[1] != self.RESP_OK:
@@ -562,12 +575,15 @@ class RP2040_u2if:
 
         out_end = out_end if out_end is not None else len(out_buffer)
         in_end = in_end if in_end is not None else len(in_buffer)
+        # Check before the write, so a read that is too big leaves the bus alone.
+        _check_i2c_read_size(in_end - in_start)
 
         # The single command must fit in one 64-byte report: 5 header bytes
         # and up to 59 bytes to write. Its reply has 2 header bytes and up to
-        # 62 bytes read. Larger or empty transfers use a separate write and
-        # read, as on older firmware.
-        fits = 0 < out_end - out_start <= 59 and 0 < in_end - in_start <= 62
+        # 62 bytes read. Larger writes and empty transfers use a separate
+        # write and read, as on older firmware. Reads over 62 bytes were
+        # rejected above.
+        fits = 0 < out_end - out_start <= 59 and 0 < in_end - in_start <= _I2C_READ_MAX
 
         if fits and not self.FLAG_I2C_NO_WRITE_THEN_READ_AVAILABLE:
             try:

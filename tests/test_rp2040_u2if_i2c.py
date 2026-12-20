@@ -213,23 +213,35 @@ def test_old_firmware_falls_back_once(old_board):
     assert [r[0] for r in old_board.hid.reports[3:]] == [I2C0_WRITE, I2C0_READ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=IndexError,
-    reason="_i2c_read() sends any size, but one reply holds only 62 bytes",
-)
-def test_63_byte_read(board):
-    buf = bytearray(63)
-    board.driver.i2c_writeto_then_readfrom(ADDR, bytes([0x00]), buf)
-    assert buf == read_data(63)
+def test_62_byte_read_on_its_own(board):
+    buf = bytearray(62)
+    board.driver.i2c_readfrom_into(ADDR, buf)
+    (sent,) = board.hid.reports
+    assert sent[:4] == bytes([I2C0_READ, ADDR, 0x01, 62])
+    assert buf == read_data(62)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="_i2c_write() treats end=0 as no end and writes the whole buffer",
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda d: d.i2c_writeto_then_readfrom(ADDR, bytes([0x00]), bytearray(63)),
+        lambda d: d.i2c_readfrom_into(ADDR, bytearray(63)),
+    ],
+    ids=["writeto_then_readfrom", "readfrom_into"],
 )
+@pytest.mark.parametrize("fixture", ["board", "old_board"])
+def test_63_byte_read_raises_before_sending(call, fixture, request):
+    # Blinka 10.5.0 raises IndexError after the firmware has read 63 bytes into
+    # its 64-byte reply, and after a write with no STOP.
+    target = request.getfixturevalue(fixture)
+    with pytest.raises(ValueError, match="62 bytes"):
+        call(target.driver)
+    assert not target.hid.reports
+
+
 def test_explicit_out_end_zero_writes_nothing(board):
-    board.driver.i2c_writeto_then_readfrom(
-        ADDR, bytes([0xE5, 0xE7]), bytearray(1), out_end=0
-    )
-    assert not board.hid.sent(I2C0_WRITE, I2C0_WRITE_THEN_READ)
+    # Blinka 10.5.0 treats end=0 as no end and writes the whole buffer.
+    buf = bytearray(1)
+    board.driver.i2c_writeto_then_readfrom(ADDR, bytes([0xE5, 0xE7]), buf, out_end=0)
+    assert [r[0] for r in board.hid.reports] == [I2C0_READ]
+    assert buf == read_data(1)
